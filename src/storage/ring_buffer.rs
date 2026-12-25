@@ -26,6 +26,11 @@ use super::{Empty, Full};
 #[derive(Debug)]
 pub struct RingBuffer<'a, T: 'a> {
     storage: ManagedSlice<'a, T>,
+    /// Logical capacity. For lazy buffers this stays at the configured
+    /// window size while `storage` is allocated on first use.
+    capacity: usize,
+    #[cfg(feature = "alloc")]
+    lazy_alloc: Option<fn(usize) -> alloc::vec::Vec<T>>,
     read_at: usize,
     length: usize,
 }
@@ -38,10 +43,49 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     where
         S: Into<ManagedSlice<'a, T>>,
     {
+        let storage = storage.into();
+        let capacity = storage.len();
         RingBuffer {
-            storage: storage.into(),
+            storage,
+            capacity,
+            #[cfg(feature = "alloc")]
+            lazy_alloc: None,
             read_at: 0,
             length: 0,
+        }
+    }
+
+    /// Create a ring buffer with a logical capacity but no backing storage.
+    ///
+    /// `capacity()` and window calculations report the configured capacity
+    /// immediately (so TCP window scaling is negotiated as usual), while the
+    /// backing `Vec` is allocated only on the first write/enqueue.
+    #[cfg(feature = "alloc")]
+    pub fn lazy(capacity: usize) -> RingBuffer<'a, T>
+    where
+        T: Copy + Default,
+    {
+        fn allocate<T: Copy + Default>(capacity: usize) -> alloc::vec::Vec<T> {
+            alloc::vec![T::default(); capacity]
+        }
+
+        RingBuffer {
+            storage: ManagedSlice::Owned(alloc::vec::Vec::new()),
+            capacity,
+            lazy_alloc: Some(allocate::<T>),
+            read_at: 0,
+            length: 0,
+        }
+    }
+
+    /// Allocate lazy storage on first use.
+    #[inline]
+    fn ensure_storage(&mut self) {
+        #[cfg(feature = "alloc")]
+        if self.storage.len() == 0 {
+            if let Some(allocate) = self.lazy_alloc.take() {
+                self.storage = ManagedSlice::Owned(allocate(self.capacity));
+            }
         }
     }
 
@@ -53,7 +97,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
     /// Return the maximum number of elements in the ring buffer.
     pub fn capacity(&self) -> usize {
-        self.storage.len()
+        self.capacity
     }
 
     /// Clear the ring buffer, and reset every element.
@@ -124,6 +168,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             return Err(Full);
         }
 
+        self.ensure_storage();
         let index = self.get_idx_unchecked(self.length);
         let res = f(&mut self.storage[index]);
         if res.is_ok() {
@@ -190,6 +235,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
         let write_at = self.get_idx(self.length);
         let max_size = self.contiguous_window();
+        self.ensure_storage();
         let (size, result) = f(&mut self.storage[write_at..write_at + max_size]);
         assert!(size <= max_size);
         self.length += size;
@@ -310,7 +356,11 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         if size > until_end {
             size = until_end
         }
+        if size == 0 {
+            return &mut [];
+        }
 
+        self.ensure_storage();
         &mut self.storage[start_at..start_at + size]
     }
 
@@ -343,6 +393,9 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Panics if the number of elements given exceeds the number of unallocated elements.
     pub fn enqueue_unallocated(&mut self, count: usize) {
         assert!(count <= self.window());
+        if count > 0 {
+            self.ensure_storage();
+        }
         self.length += count;
     }
 
@@ -799,5 +852,40 @@ mod test {
 
         let large = ring.enqueue_many(8);
         assert_eq!(large.len(), 8);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn test_lazy_buffer_defers_allocation() {
+        let mut ring: RingBuffer<u8> = RingBuffer::lazy(8);
+        assert_eq!(ring.capacity(), 8);
+        assert_eq!(ring.window(), 8);
+        assert!(!ring.is_full());
+        assert_eq!(ring.storage.len(), 0);
+        assert_eq!(ring.get_allocated(0, 8), b"");
+
+        let mut empty = [0u8; 4];
+        assert_eq!(ring.dequeue_slice(&mut empty), 0);
+        assert_eq!(ring.storage.len(), 0);
+
+        assert_eq!(ring.enqueue_slice(b"hello"), 5);
+        assert_eq!(ring.storage.len(), 8);
+        assert_eq!(ring.get_allocated(0, 8), b"hello");
+        assert_eq!(ring.dequeue_slice(&mut empty), 4);
+        assert_eq!(&empty, b"hell");
+        assert_eq!(ring.get_allocated(0, 8), b"o");
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn test_lazy_buffer_allocates_for_unallocated_write() {
+        let mut ring: RingBuffer<u8> = RingBuffer::lazy(8);
+        assert_eq!(ring.write_unallocated(0, b"abc"), 3);
+        assert_eq!(ring.storage.len(), 8);
+        ring.enqueue_unallocated(3);
+
+        let mut data = [0u8; 8];
+        assert_eq!(ring.read_allocated(0, &mut data), 3);
+        assert_eq!(&data[..3], b"abc");
     }
 }
