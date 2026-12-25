@@ -11,7 +11,7 @@ use crate::phy::PacketMeta;
 #[cfg(feature = "async")]
 use crate::socket::WakerRegistration;
 use crate::socket::{Context, PollAt};
-use crate::storage::{Assembler, RingBuffer};
+use crate::storage::Assembler;
 use crate::time::{Duration, Instant};
 use crate::wire::{
     IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
@@ -19,6 +19,9 @@ use crate::wire::{
 };
 
 mod congestion;
+mod socket_buffer;
+
+pub use self::socket_buffer::SocketBuffer;
 
 macro_rules! tcp_trace {
     ($($arg:expr),*) => (net_log!(trace, $($arg),*));
@@ -97,9 +100,6 @@ impl Display for RecvError {
 }
 
 impl core::error::Error for RecvError {}
-
-/// A TCP socket ring buffer.
-pub type SocketBuffer<'a> = RingBuffer<'a, u8>;
 
 /// The state of a TCP socket, according to [RFC 793].
 ///
